@@ -8,8 +8,14 @@ from typing import Optional
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
-mcp = FastMCP("apk-studio-mcp")
+mcp = FastMCP(
+    "apk-studio-mcp",
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=False,
+    ),
+)
 
 GITHUB_API = "https://api.github.com"
 
