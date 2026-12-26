@@ -353,7 +353,130 @@ async def download_artifact(
             "apk_files": extracted_apks,
         }
 
+@mcp.tool()
+async def read_github_file(
+    repo: str,
+    file_path: str,
+    branch: str = "main",
+    github_jeton: Optional[str] = None,
+) -> dict:
+    """Lit directement le contenu d'un fichier dans un dépôt GitHub."""
+    token = _get_token(github_jeton)
+    async with httpx.AsyncClient(headers=_headers(token), timeout=30.0) as client:
+        res = await client.get(
+            f"{GITHUB_API}/repos/{repo}/contents/{file_path}",
+            params={"ref": branch},
+        )
+        if res.status_code != 200:
+            return {"error": f"Fichier introuvable ({res.status_code}): {res.text}"}
+        data = res.json()
+        content = base64.b64decode(data["content"]).decode("utf-8", errors="replace")
+        return {
+            "path": data["path"],
+            "sha": data["sha"],
+            "content": content,
+        }
 
+
+@mcp.tool()
+async def push_files_to_github_and_build(
+    repo: str,
+    files: dict[str, str],
+    branch: str = "main",
+    workflow_file: str = "build.yml",
+    commit_message: str = "feat: push code via APK Studio MCP",
+    trigger_build: bool = True,
+    github_jeton: Optional[str] = None,
+) -> dict:
+    """Envoie directement un ou plusieurs fichiers (chemin -> code texte) sur GitHub en un seul commit et lance optionnellement le workflow de compilation."""
+    token = _get_token(github_jeton)
+    if not files:
+        return {"error": "Aucun fichier fourni."}
+
+    async with httpx.AsyncClient(headers=_headers(token), timeout=60.0) as client:
+        # 1. Récupérer le commit et l'arbre actuels de la branche
+        ref_res = await client.get(f"{GITHUB_API}/repos/{repo}/git/ref/heads/{branch}")
+        if ref_res.status_code != 200:
+            return {"error": f"Branche introuvable ({ref_res.status_code}): {ref_res.text}"}
+        base_commit_sha = ref_res.json()["object"]["sha"]
+
+        commit_res = await client.get(f"{GITHUB_API}/repos/{repo}/git/commits/{base_commit_sha}")
+        base_tree_sha = commit_res.json()["tree"]["sha"]
+
+        # 2. Créer un blob par fichier envoyé par Claude
+        tree_items = []
+        for rel_path, content in files.items():
+            if rel_path.startswith(".github/workflows/"):
+                continue  # Protège les workflows existants
+            blob_res = await client.post(
+                f"{GITHUB_API}/repos/{repo}/git/blobs",
+                json={"content": content, "encoding": "utf-8"},
+            )
+            if blob_res.status_code == 201:
+                tree_items.append({
+                    "path": rel_path.lstrip("/"),
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": blob_res.json()["sha"],
+                })
+
+        if not tree_items:
+            return {"error": "Aucun fichier valide à pousser."}
+
+        # 3. Créer le tree et le commit unique
+        tree_res = await client.post(
+            f"{GITHUB_API}/repos/{repo}/git/trees",
+            json={"base_tree": base_tree_sha, "tree": tree_items},
+        )
+        new_tree_sha = tree_res.json()["sha"]
+
+        new_commit_res = await client.post(
+            f"{GITHUB_API}/repos/{repo}/git/commits",
+            json={"message": commit_message, "tree": new_tree_sha, "parents": [base_commit_sha]},
+        )
+        new_commit_sha = new_commit_res.json()["sha"]
+
+        await client.patch(
+            f"{GITHUB_API}/repos/{repo}/git/refs/heads/{branch}",
+            json={"sha": new_commit_sha},
+        )
+
+        # 4. Déclencher le workflow de compilation si demandé
+        dispatch_status = None
+        if trigger_build:
+            disp_res = await client.post(
+                f"{GITHUB_API}/repos/{repo}/actions/workflows/{workflow_file}/dispatches",
+                json={"ref": branch},
+            )
+            dispatch_status = disp_res.status_code
+
+        return {
+            "status": "pushed_and_triggered" if dispatch_status == 204 else "pushed",
+            "commit_sha": new_commit_sha,
+            "files_uploaded": [item["path"] for item in tree_items],
+            "dispatch_status": dispatch_status,
+        }
+
+
+@mcp.tool()
+async def trigger_workflow(
+    repo: str,
+    workflow_file: str = "build.yml",
+    branch: str = "main",
+    github_jeton: Optional[str] = None,
+) -> dict:
+    """Lance manuellement un workflow GitHub Actions."""
+    token = _get_token(github_jeton)
+    async with httpx.AsyncClient(headers=_headers(token), timeout=30.0) as client:
+        res = await client.post(
+            f"{GITHUB_API}/repos/{repo}/actions/workflows/{workflow_file}/dispatches",
+            json={"ref": branch},
+        )
+        return {
+            "status": "triggered" if res.status_code == 204 else "failed",
+            "http_code": res.status_code,
+        }
+        
 if __name__ == "__main__":
     transport = os.environ.get("MCP_TRANSPORT", "streamable-http")
     if transport == "stdio":
